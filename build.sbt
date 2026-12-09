@@ -20,6 +20,7 @@ lazy val commonSettings = Seq(
 )
 
 val opalVersion = "7.0.1-SNAPSHOT"
+val sturdyVersion = "0.1"
 val sootUpVersion = "3.0.2-SNAPSHOT"
 val playJsonVersion = "3.0.6"
 val fasterXmlJacksonVersion = "2.21.2"
@@ -122,6 +123,17 @@ lazy val jcg_opal_testadapter = project.settings(
     jcg_annotation_matcher, // TODO
     jcg_testadapter_commons
 )
+
+// Sturdy is loaded from the local maven repository (~/.m2/repository): run `sbt sturdy_jvm_bytecode/publishM2` in
+// Sturdy (https://github.com/svenkeidel/sturdy.scala). It depends on the same version of OPAL as JCG.
+lazy val jcg_sturdy_testadapter = project.settings(
+    commonSettings,
+    name := "JCG Sturdy Test Adapter",
+    resolvers += Resolver.mavenLocal,
+    libraryDependencies += "de.uni-mainz.informatik.pl" %% "sturdy_jvm_bytecode" % sturdyVersion,
+    assembly / aggregate := false,
+    publishArtifact := false
+).dependsOn(jcg_testadapter_commons)
 
 lazy val jcg_doop_testadapter = project.settings(
     commonSettings,
@@ -254,6 +266,7 @@ lazy val jcg_evaluation = project.settings(
     jcg_soot_testadapter,
     jcg_sootup_testadapter,
     jcg_opal_testadapter,
+    jcg_sturdy_testadapter,
     jcg_doop_testadapter,
     jcg_tai_e_testadapter,
     jcg_valuecg_testadapter,

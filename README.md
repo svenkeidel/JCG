@@ -48,6 +48,11 @@ against the test suite. Besides testing DOOP, the adapter also allows to generat
 project. The adapter can also serialize the generated call graph in a unified format
 (see Section Call-graph Serialization).
 
+- **jcg_sturdy_testadapter** accommodates an adapter that allows to test the call graph of the abstract interpreter
+for JVM bytecode of [Sturdy](https://github.com/svenkeidel/sturdy.scala) (algorithm `AbstractInterpreter`) against
+the test suite. The analysis starts at the main method of the project, so the project needs a main class
+(see Section Sturdy).
+
 - **jcg_data_format** holds the data structure which are used to represent the call graphs internally.
 And data classes for project specifications.
 
@@ -181,6 +186,20 @@ $ sbt publishLocal
 ```
 
 ``````
+
+### Sturdy
+The Sturdy adapter loads Sturdy from the local Maven repository (`~/.m2/repository`). Sturdy depends on the same
+development build of OPAL as JCG, so first publish OPAL as described above, then publish Sturdy:
+```
+$ git clone https://github.com/svenkeidel/sturdy.scala.git
+$ cd sturdy.scala
+$ sbt sturdy_core/publishM2 sturdy_jvm_bytecode/publishM2
+```
+
+The abstract interpreter analyzes the main method with an argument array of unknown length; the JDK is library code,
+for which it uses its models of JDK methods. It stops after a timeout in seconds, given by the system property
+`sturdy.timeout` or the environment variable `STURDY_TIMEOUT` (default 600, no limit if <= 0). The call graph of an
+analysis that times out contains the edges of all rounds of the analysis that ran.
 
 ## Usage-ready Docker Container
 
