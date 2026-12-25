@@ -1,6 +1,4 @@
-import java.io.File
-import java.io.FileInputStream
-
+import java.io.{BufferedInputStream, File, FileInputStream}
 import org.opalj.br
 import org.opalj.br.Annotation
 import org.opalj.br.analyses.Project
@@ -8,6 +6,13 @@ import org.opalj.br.analyses.SomeProject
 import org.opalj.log.GlobalLogContext
 import org.opalj.log.OPALLogger
 import play.api.libs.json.Json
+
+import java.nio.file.Path
+import java.util.zip.GZIPInputStream
+import scala.collection.compat.immutable.ArraySeq
+import scala.util.boundary
+import scala.util.boundary.break
+import scala.util.Using
 
 /**
  * For a given project and a computed (serialized as json representation of [[ReachableMethods]])
@@ -25,33 +30,38 @@ object CGMatcher {
      *               as root.
      */
     def matchCallSites(
-        projectSpec:         ProjectSpecification,
-        JREPath:             String,
-        parent:              File,
-        serializedCallGraph: File,
+        adapterOptions:      AdapterOptions,
+        callGraph:           ReachableMethods,
         verbose:             Boolean              = false
-    ): Assessment = {
+    ): Assessment = boundary {
+        val classPath = adapterOptions.getStringArray("classPath")
+        val jdkPath = adapterOptions.getPath("JDKPath")
+        val target = adapterOptions.getString("target")
+
         if (!verbose)
             OPALLogger.updateLogger(GlobalLogContext, new DevNullLogger())
 
-        val jreFiles = JRELocation.getAllJREJars(JREPath)
-        implicit val p: SomeProject = Project(
-            Array(projectSpec.target(parent)) ++ projectSpec.allClassPathEntryFiles(parent) ++ jreFiles,
-            Array.empty[File]
-        )
+        val projectFiles = (classPath.prepended(target)).map(File(_))
+        val jreFiles = JRELocation.getAllJREJars(jdkPath).map(_.toFile)
 
-        if(!serializedCallGraph.exists()){
-            return Error;
+        projectFiles.find(file => !file.exists()) match {
+            case Some(file) => throw java.io.IOException(s"File $file does not exist")
+            case None => {}
         }
 
-        val computedReachableMethods =
-            Json.parse(new FileInputStream(serializedCallGraph)).validate[ReachableMethods].get.toMap
+        implicit val p: SomeProject = Project(
+            projectFiles = projectFiles,
+            libraryFiles = jreFiles.toArray
+        )
 
+        var annotatedMethodFound = false
         for {
-            clazz ← p.allProjectClassFiles
-            method ← clazz.methodsWithBody
+            clazz <- p.allProjectClassFiles
+            method <- clazz.methodsWithBody
             if AnnotationHelper.isAnnotatedMethod(method)
         } {
+            annotatedMethodFound = true
+
             // check if the call site might not be ambiguous
             AnnotationVerifier.verifyNoAmbiguousCalls(method)
 
@@ -62,7 +72,7 @@ object CGMatcher {
                 val directCallAnnotations = AnnotationHelper.directCallAnnotations(annotation)
 
                 val csAssessment = handleDirectCallAnnotations(
-                    computedReachableMethods.getOrElse(annotatedMethod, Set.empty),
+                    callGraph.reachableMethods.getOrElse(annotatedMethod, Map.empty),
                     annotatedMethod,
                     method,
                     directCallAnnotations,
@@ -70,13 +80,13 @@ object CGMatcher {
                 )
 
                 if (csAssessment.isUnsound) {
-                    return Unsound;
+                    break(Unsound)
                 }
 
                 val indirectCallAnnotations = AnnotationHelper.indirectCallAnnotations(annotation)
 
                 val icsAssessment = handleIndirectCallAnnotations(
-                    computedReachableMethods,
+                    callGraph.reachableMethods,
                     method,
                     indirectCallAnnotations,
                     verbose
@@ -85,12 +95,15 @@ object CGMatcher {
                 val finalAssessment = csAssessment.combine(icsAssessment)
 
                 if (!finalAssessment.isSound)
-                    return finalAssessment;
+                    break(finalAssessment)
             }
 
         }
 
-        Sound
+        if(annotatedMethodFound)
+            Sound
+        else
+            throw RuntimeException(s"No annotated method found in ${projectFiles.mkString(", ")}")
     }
 
     /**
@@ -98,43 +111,41 @@ object CGMatcher {
      * whether the prohibit call targets are not present in the computed call graph.
      */
     private def handleDirectCallAnnotations(
-        computedCallSites:     Set[CallSite],
+        computedCallSites:     Map[CallSite,Set[CallTarget]],
         annotatedMethod:       Method,
         method:                br.Method,
         directCallAnnotations: Seq[Annotation],
         verbose:               Boolean
-    )(implicit p: SomeProject): Assessment = {
+    )(implicit p: SomeProject): Assessment = boundary {
         var finalAssessment: Assessment = Sound
-        for (annotation ← directCallAnnotations) {
+        for (annotation <- directCallAnnotations) {
             // here we identify call sites only by name and line number, not regarding types
             AnnotationVerifier.verifyDirectCallAnnotation(annotation, method)
 
             val line = AnnotationHelper.getLineNumber(annotation)
             val name = AnnotationHelper.getName(annotation)
 
-            computedCallSites.find { cs ⇒
+            computedCallSites.find { (cs,_) ⇒
                 cs.line == line && cs.declaredTarget.name == name
             } match {
-                case Some(computedCallSite) ⇒
+                case Some((computedCallSite,computedTargets)) ⇒
 
-                    val computedTargets = computedCallSite.targets.map(_.declaringClass)
+                    val computedTargetClasses = computedTargets.map(callTarget => callTarget.method.declaringClass)
 
-                    val resolvedTargets = AnnotationHelper.getResolvedTargets(annotation)
-                    AnnotationVerifier.verifyJVMTypes(resolvedTargets)
-                    for (annotatedTgt ← resolvedTargets) {
-                        if (!computedTargets.contains(annotatedTgt)) {
+                    val resolvedTargetClasses = AnnotationHelper.getResolvedTargets(annotation)
+                    for (annotatedTgtClass <- resolvedTargetClasses) {
+                        if (!computedTargetClasses.contains(annotatedTgtClass)) {
                             if (verbose)
-                                println(s"$line:${annotatedMethod.declaringClass}#${annotatedMethod.name}:\t there is no call to $annotatedTgt#$name")
-                            return Unsound;
+                                println(s"$line:${annotatedMethod.declaringClass}#${annotatedMethod.name}:\t there is no call to $annotatedTgtClass#$name")
+                            break(Unsound)
                         } else {
                             if (verbose) println("found it")
                         }
                     }
 
                     val prohibitedTargets = AnnotationHelper.getProhibitedTargets(annotation)
-                    AnnotationVerifier.verifyJVMTypes(prohibitedTargets)
-                    for (prohibitedTgt ← prohibitedTargets) {
-                        if (computedTargets.contains(prohibitedTgt)) {
+                    for (prohibitedTgt <- prohibitedTargets) {
+                        if (computedTargetClasses.contains(prohibitedTgt)) {
                             if (verbose)
                                 println(s"$line:${annotatedMethod.declaringClass}#${annotatedMethod.name}:\t there is a call to prohibited target $prohibitedTgt#$name")
                             finalAssessment = finalAssessment.combine(Imprecise)
@@ -144,7 +155,7 @@ object CGMatcher {
                     }
                 case _ ⇒
                     // there is no matching call site in the computed call graph
-                    return Unsound;
+                    break(Unsound)
             }
         }
 
@@ -156,32 +167,30 @@ object CGMatcher {
      * whether the prohibit call targets are not present in the computed call graph.
      */
     private def handleIndirectCallAnnotations(
-        reachableMethods:        Map[Method, Set[CallSite]],
+        reachableMethods:        Map[Method, Map[CallSite, Set[CallTarget]]],
         source:                  br.Method,
         indirectCallAnnotations: Seq[Annotation],
         verbose:                 Boolean
-    )(implicit p: SomeProject): Assessment = {
+    )(implicit p: SomeProject): Assessment = boundary {
         val annotatedSource = convertMethod(source)
         var finalAssessment: Assessment = Sound
-        for (annotation ← indirectCallAnnotations) {
+        for (annotation <- indirectCallAnnotations) {
             AnnotationVerifier.verifyCallExistence(annotation, source)
 
             val name = AnnotationHelper.getName(annotation)
-            val returnType = AnnotationHelper.getReturnType(annotation).toJVMTypeName
-            val parameterTypes = AnnotationHelper.getParameterList(annotation).map(_.toJVMTypeName)
+            val returnType = AnnotationHelper.getReturnType(annotation).toJava
+            val parameterTypes = AnnotationHelper.getParameterList(annotation).map(_.toJava)
 
             val resolvedTargets = AnnotationHelper.getResolvedTargets(annotation)
-            AnnotationVerifier.verifyJVMTypes(resolvedTargets)
-            for (declaringClass ← resolvedTargets) {
-                val annotatedTarget = Method(name, declaringClass, returnType, parameterTypes)
+            for (declaringClass <- resolvedTargets) {
+                val annotatedTarget = Method(name, declaringClass, returnType, ArraySeq.unsafeWrapArray(parameterTypes))
                 if (!callsIndirectly(reachableMethods, annotatedSource, annotatedTarget, verbose))
-                    return Unsound;
+                    break(Unsound)
             }
 
             val prohibitedTargets = AnnotationHelper.getProhibitedTargets(annotation)
-            AnnotationVerifier.verifyJVMTypes(prohibitedTargets)
-            for (prohibitedTgt ← prohibitedTargets) {
-                val annotatedTarget = Method(name, prohibitedTgt, returnType, parameterTypes)
+            for (prohibitedTgt <- prohibitedTargets) {
+                val annotatedTarget = Method(name, prohibitedTgt, returnType, ArraySeq.unsafeWrapArray(parameterTypes))
                 if (callsIndirectly(reachableMethods, annotatedSource, annotatedTarget, verbose))
                     finalAssessment = finalAssessment.combine(Imprecise)
             }
@@ -194,11 +203,11 @@ object CGMatcher {
      * Is there a path in the call graph from the `source` to the `annotatedTarget`?
      */
     private def callsIndirectly(
-        reachableMethods: Map[Method, Set[CallSite]],
+        reachableMethods: Map[Method, Map[CallSite, Set[CallTarget]]],
         source:           Method,
         annotatedTarget:  Method,
         verbose:          Boolean
-    ): Boolean = {
+    ): Boolean = boundary {
         var visited: Set[Method] = Set(source)
         var workset: Set[Method] = Set(source)
 
@@ -206,17 +215,17 @@ object CGMatcher {
             val currentSource = workset.head
             workset = workset.tail
 
-            val computedCallSites = reachableMethods.getOrElse(currentSource, Set.empty)
+            val computedCallSites = reachableMethods.getOrElse(currentSource, Map.empty)
 
-            for (tgt ← computedCallSites.flatMap(_.targets)) {
-                if (tgt == annotatedTarget) {
+            for (targets <- computedCallSites.values; callTarget <- targets) {
+                if (callTarget.method == annotatedTarget) {
                     if (verbose) println(s"Found transitive call $source -> $annotatedTarget")
-                    return true;
+                    break(true)
                 }
 
-                if (!visited.contains(tgt)) {
-                    visited += tgt
-                    workset += tgt
+                if (!visited.contains(callTarget.method)) {
+                    visited += callTarget.method
+                    workset += callTarget.method
                 }
             }
         }
@@ -232,10 +241,10 @@ object CGMatcher {
 
     private def convertMethod(method: org.opalj.br.Method): Method = {
         val name = method.name
-        val declaringClass = method.classFile.thisType.toJVMTypeName
-        val returnType = method.returnType.toJVMTypeName
-        val parameterTypes = method.parameterTypes.toList.map(_.toJVMTypeName)
+        val declaringClass = method.classFile.thisType.toJava
+        val returnType = method.returnType.toJava
+        val parameterTypes = method.parameterTypes.map(_.toJava).toArray
 
-        Method(name, declaringClass, returnType, parameterTypes)
+        Method(name = name, declaringClass = declaringClass, returnType = returnType, parameterTypes = ArraySeq.unsafeWrapArray(parameterTypes))
     }
 }

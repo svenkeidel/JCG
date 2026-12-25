@@ -1,206 +1,236 @@
-
-import java.io.File
-import java.io.PrintWriter
-import java.io.Writer
-import java.util
-import java.util.stream.Collectors
-
-import scala.collection.JavaConverters._
-import scala.collection.mutable
-import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.core.{JsonFactory, JsonGenerator}
-import com.fasterxml.jackson.core.util.DefaultPrettyPrinter
-import com.fasterxml.jackson.module.scala.DefaultScalaModule
-
 import com.ibm.wala.classLoader.Language.JAVA
-import com.ibm.wala.ipa.callgraph.AnalysisCacheImpl
-import com.ibm.wala.ipa.callgraph.AnalysisOptions
+import com.ibm.wala.ipa.callgraph.{AnalysisCacheImpl, AnalysisOptions, CGNode}
 import com.ibm.wala.ipa.callgraph.impl.Util
-import com.ibm.wala.ipa.cha.ClassHierarchyFactory
+import com.ibm.wala.ipa.cha.{ClassHierarchy, ClassHierarchyFactory}
 import com.ibm.wala.types.MethodReference
 import com.ibm.wala.types.TypeReference
 import com.ibm.wala.util.NullProgressMonitor
-import com.ibm.wala.util.config.AnalysisScopeReader
+import com.ibm.wala.core.util.config.AnalysisScopeReader
+import com.ibm.wala.ipa.callgraph.cha.CHACallGraph
+import com.ibm.wala.ipa.summaries.LambdaSummaryClass
+import com.ibm.wala.shrike.shrikeBT.IInvokeInstruction
+import com.ibm.wala.ssa.SSAInvokeDynamicInstruction
+
+import java.io.File
+import java.io.PrintWriter
+import java.util
+import java.util.stream.Collectors
+import scala.jdk.CollectionConverters.*
+import scala.collection.mutable
+import java.nio.file.Path
+import scala.collection.immutable.ArraySeq
 
 object WalaJCGAdapter extends JavaTestAdapter {
 
-    def serializeCG(
-        algorithm: String,
-        inputDirPath: String,
-        output:         Writer,
-        adapterOptions: AdapterOptions
-    ): Long = {
-        val mainClass = adapterOptions.getString("mainClass")
-        val classPath = adapterOptions.getStringArray("classPath")
-        val JDKPath = adapterOptions.getString("JDKPath")
-        val analyzeJDK = adapterOptions.getBoolean("analyzeJDK")
+    val possibleAlgorithms: Array[String] = Array("CHA", "RTA", "0-CFA", "1-CFA", "0-1-CFA")
 
-        val before = System.nanoTime
+    val frameworkName: String = "Wala"
+
+    override type Configuration = WalaConfiguration
+
+    case class WalaConfiguration(algorithm: String, mainClass: String, classPath: Array[String], exclusionsFile: File, var options: AnalysisOptions, var classHierarchy: ClassHierarchy, cache: AnalysisCacheImpl)
+
+    override def configure[A](
+         algorithm: String,
+         target: String,
+         mainClass: String,
+         classPath: Array[String],
+         javaVersion: Int,
+         jdkPath: Path,
+         analyzeJDK: Boolean)
+    (actionWithConfiguration: Configuration => A): A = {
+
         val cl = Thread.currentThread.getContextClassLoader
-
-        var cp = util.Arrays.stream(classPath).collect(Collectors.joining(File.pathSeparator))
-        cp = inputDirPath + File.pathSeparator + cp
 
         // write wala.properties with the specified JDK and store it in the classpath
         val tmp = new File("tmp")
         tmp.mkdirs()
         val walaPropertiesFile = new File(tmp, "wala.properties")
         val pw = new PrintWriter(walaPropertiesFile)
-        pw.println(s"java_runtime_dir = $JDKPath")
+        pw.println(s"java_runtime_dir = $jdkPath")
         pw.close()
 
-        /*val sysloader = classOf[WalaProperties].getClassLoader.asInstanceOf[URLClassLoader]
-        val sysclass = classOf[URLClassLoader]
-        val m = sysclass.getDeclaredMethod("addURL", classOf[URL])
-        m.setAccessible(true)
-        m.invoke(sysloader, tmp.toURI.toURL)*/
-
-        val ex = if (analyzeJDK) {
+        val exclusionsFile = if (analyzeJDK) {
             new File(cl.getResource("no-exclusions.txt").getFile)
         } else {
             // TODO exclude more of the jdk
             new File(cl.getResource("Java60RegressionExclusions.txt").getFile)
         }
 
-        val scope = AnalysisScopeReader.makeJavaBinaryAnalysisScope(cp, ex)
-
         // we do not need the wala.properties anymore!
         walaPropertiesFile.delete()
         tmp.delete()
 
-        val classHierarchy = ClassHierarchyFactory.make(scope)
-
-        val entrypoints =
-            if (mainClass == null) {
-                new AllSubtypesOfApplicationEntrypoints(scope, classHierarchy)
-            } else {
-                val mainClassWala = "L" + mainClass.replace(".", "/")
-                Util.makeMainEntrypoints(scope, classHierarchy, mainClassWala)
-            }
-
-        val options = new AnalysisOptions(scope, entrypoints)
-        options.setReflectionOptions(AnalysisOptions.ReflectionOptions.FULL)
-
         val cache = new AnalysisCacheImpl
 
-        val cg =
-            if (algorithm.contains("0-CFA")) {
-                val ncfaBuilder = Util.makeZeroCFABuilder(JAVA, options, cache, classHierarchy, scope)
-                ncfaBuilder.makeCallGraph(options)
-            } else if (algorithm.contains("0-1-CFA")) {
-                val cfaBuilder = Util.makeZeroOneCFABuilder(JAVA, options, cache, classHierarchy, scope)
-                cfaBuilder.makeCallGraph(options)
-            } else if (algorithm.contains("1-CFA")) {
-                val cfaBuilder = Util.makeNCFABuilder(1, options, cache, classHierarchy, scope)
-                cfaBuilder.makeCallGraph(options)
-            } else if (algorithm.contains("RTA")) {
-                val rtaBuilder = Util.makeRTABuilder(options, cache, classHierarchy, scope)
-                rtaBuilder.makeCallGraph(options, new NullProgressMonitor)
-            } else if (algorithm.contains("CHA")) {
-                import com.ibm.wala.ipa.callgraph.cha.CHACallGraph
-                val CG = new CHACallGraph(classHierarchy)
-                CG.init(entrypoints)
-                CG
-            } else throw new IllegalArgumentException
-        val after = System.nanoTime
-
-        val initialEntryPoints = cg.getFakeRootNode.iterateCallSites().asScala.map(_.getDeclaredTarget)
-
-        val worklist = mutable.Queue(initialEntryPoints.toSeq: _*)
-        val processed = mutable.Set(worklist.toSeq: _*)
-
-        var reachableMethods = Set.empty[ReachableMethod]
-        while (worklist.nonEmpty) {
-            val currentMethod = worklist.dequeue()
-
-            val currentMethodResolved = classHierarchy.resolveMethod(currentMethod)
-            if (currentMethodResolved == null) {
-
-            }
-            val callSites = for {
-                cgNode ← cg.getNodes(currentMethod).asScala
-                cs ← cgNode.iterateCallSites().asScala
-            } yield {
-                val tgtsWala = cg.getPossibleTargets(cgNode, cs).asScala.map(_.getMethod.getReference)
-                tgtsWala.foreach { tgt ⇒
-                    if (!processed.contains(tgt)) {
-                        worklist += tgt
-                        processed += tgt
-                    }
-                }
-                if (currentMethodResolved != null) {
-                    val declaredTarget = cs.getDeclaredTarget
-                    val line = try {
-                        currentMethodResolved.getLineNumber(cs.getProgramCounter)
-                    } catch {
-                        case _: ArrayIndexOutOfBoundsException ⇒ -1
-                    }
-                    val tgts = tgtsWala.map(createMethodObject).toSet
-                    Some(CallSite(
-                        createMethodObject(declaredTarget),
-                        line,
-                        Some(cs.getProgramCounter),
-                        tgts
-                    ))
-                } else {
-                    None
-                }
-            }
-
-            reachableMethods +=
-                ReachableMethod(createMethodObject(currentMethod), callSites.toSet.flatten)
-        }
-
-        // Write to JSON using a stream to fix issues with CGs too large for memory
-        val data = ReachableMethods(reachableMethods)
-        
-        // using Jackson directly instead of play-json
-        val factory = new JsonFactory()
-        val generator = factory.createGenerator(output)
-        generator.setPrettyPrinter(new DefaultPrettyPrinter())
-        
-        new ObjectMapper()
-            .registerModule(DefaultScalaModule)
-            .writerWithDefaultPrettyPrinter()
-            .writeValue(generator, data)
-        
-        generator.close()
-
-        after - before
+        actionWithConfiguration(WalaConfiguration(algorithm, mainClass, classPath.prepended(target), exclusionsFile, null, null, cache))
     }
 
-    val possibleAlgorithms: Array[String] = Array("0-1-CFA", "RTA", "0-CFA", "1-CFA", "CHA") //Array("0-1-CFA") //"RTA = "0-CFA = "1-CFA = "0-1-CFA")
+    override def parseClassFilesAndGenerateIR(configuration: Configuration): Unit = {
+        val scope = AnalysisScopeReader.instance.makeJavaBinaryAnalysisScope(configuration.classPath.mkString(File.pathSeparator), configuration.exclusionsFile)
 
-    val frameworkName: String = "WALA"
+        configuration.classHierarchy = ClassHierarchyFactory.make(scope)
 
-    private def createMethodObject(method: MethodReference): Method = {
-        val name = method.getName.toString
-        val declaringClass = toJVMString(method.getDeclaringClass)
-        val returnType = toJVMString(method.getReturnType)
-        val indexes = 0 until method.getNumberOfParameters
-        val params = indexes.map(i ⇒ toJVMString(method.getParameterType(i))).toList
-
-        Method(name, declaringClass, returnType, params)
-
-    }
-
-    private def toJVMString(typeReference: TypeReference): String =
-        if (typeReference.isClassType || isArrayOfClassType(typeReference)) {
-            typeReference.getName.toString+";"
-        } else {
-            typeReference.getName.toString
-        }
-
-    private def isArrayOfClassType(typeReference: TypeReference): Boolean = {
-        if (typeReference.isArrayType) {
-            val elementType = typeReference.getArrayElementType
-            if (elementType.isClassType) {
-                true
+        val entrypoints =
+            if (configuration.mainClass == null) {
+                new AllSubtypesOfApplicationEntrypoints(scope, configuration.classHierarchy)
             } else {
-                isArrayOfClassType(elementType)
+                val mainClassWala = "L" + configuration.mainClass.replace(".", "/")
+                Util.makeMainEntrypoints(configuration.classHierarchy, mainClassWala)
             }
-        } else {
-            false
+
+        configuration.options = new AnalysisOptions(scope, entrypoints)
+        configuration.options.setReflectionOptions(AnalysisOptions.ReflectionOptions.FULL)
+
+        for (clazz <- configuration.classHierarchy.iterator().asScala;
+             method <- clazz.getDeclaredMethods.iterator().asScala) {
+            try {
+                configuration.cache.getIR(method)
+            } catch {
+                case (_: Throwable) =>
+            }
         }
     }
+
+    override type CallGraph = com.ibm.wala.ipa.callgraph.CallGraph
+
+    override def computeCallGraph(configuration: Configuration): WalaJCGAdapter.CallGraph = {
+        configuration.algorithm match
+            case "0-CFA" =>
+                val ncfaBuilder = Util.makeZeroCFABuilder(JAVA, configuration.options, configuration.cache, configuration.classHierarchy)
+                ncfaBuilder.makeCallGraph(configuration.options)
+            case "0-1-CFA" =>
+                val cfaBuilder = Util.makeZeroOneCFABuilder(JAVA, configuration.options, configuration.cache, configuration.classHierarchy)
+                cfaBuilder.makeCallGraph(configuration.options)
+            case "1-CFA" =>
+                val cfaBuilder = Util.makeNCFABuilder(1, JAVA, configuration.options, configuration.cache, configuration.classHierarchy)
+                cfaBuilder.makeCallGraph(configuration.options)
+            case "RTA" =>
+                val rtaBuilder = Util.makeRTABuilder(configuration.options, configuration.cache, configuration.classHierarchy)
+                rtaBuilder.makeCallGraph(configuration.options, new NullProgressMonitor)
+            case "CHA" =>
+                val CG = new CHACallGraph(configuration.classHierarchy)
+                CG.init(configuration.options.getEntrypoints.asInstanceOf)
+                CG
+            case _ => throw new IllegalArgumentException
+    }
+
+    override def computeCallGraphWithOnTheFlyIR(configuration: WalaConfiguration): CallGraph = {
+        val scope = AnalysisScopeReader.instance.makeJavaBinaryAnalysisScope(configuration.classPath.mkString(File.pathSeparator), configuration.exclusionsFile)
+
+        configuration.classHierarchy = ClassHierarchyFactory.make(scope)
+
+        val entrypoints =
+            if (configuration.mainClass == null) {
+                new AllSubtypesOfApplicationEntrypoints(scope, configuration.classHierarchy)
+            } else {
+                val mainClassWala = "L" + configuration.mainClass.replace(".", "/")
+                Util.makeMainEntrypoints(configuration.classHierarchy, mainClassWala)
+            }
+
+        configuration.options = new AnalysisOptions(scope, entrypoints)
+        configuration.options.setReflectionOptions(AnalysisOptions.ReflectionOptions.FULL)
+
+        computeCallGraph(configuration)
+    }
+
+    override def callGraphToJCG(configuration: WalaConfiguration, walaCallGraph: CallGraph): mutable.Map[Method, mutable.Map[CallSite, mutable.Set[CallTarget]]] = {
+
+        val bootstrapMethods = getBootstrapMethods(walaCallGraph)
+
+        val jcgCallGraph = mutable.Map.empty[Method, mutable.Map[CallSite, mutable.Set[CallTarget]]]
+
+        for (callerWala <- walaCallGraph.asScala;
+             caller = walaMethodToJCGMethod(walaCallGraph, bootstrapMethods, callerWala.getMethod.getReference);
+             callSiteWala <- callerWala.iterateCallSites().asScala;
+             targetWala <- walaCallGraph.getPossibleTargets(callerWala, callSiteWala).asScala) {
+
+            val callType = callSiteWala.getInvocationCode match {
+                case IInvokeInstruction.Dispatch.VIRTUAL => CallType.InvokeVirtual
+                case IInvokeInstruction.Dispatch.STATIC => CallType.InvokeStatic
+                case IInvokeInstruction.Dispatch.SPECIAL => CallType.InvokeSpecial
+                case IInvokeInstruction.Dispatch.INTERFACE => CallType.InvokeInterface
+            }
+            val declaredTarget = walaMethodToJCGMethod(walaCallGraph, bootstrapMethods, callSiteWala.getDeclaredTarget)
+
+            val pc = callSiteWala.getProgramCounter
+
+            val line = pc + 1
+
+            val callSite = CallSite(callType = callType, declaredTarget = declaredTarget, line = line, pc = Some(pc))
+
+            val target = walaMethodToJCGMethod(walaCallGraph, bootstrapMethods, targetWala.getMethod.getReference)
+
+            val callSiteMap = jcgCallGraph.getOrElseUpdate(caller, mutable.Map())
+            val targets = callSiteMap.getOrElseUpdate(callSite, mutable.Set.empty)
+            targets += CallTarget(target)
+        }
+
+        jcgCallGraph
+    }
+
+    private def walaMethodToJCGMethod(callGraph: CallGraph, bootstrapMethods: Map[(String,Int), CGNode], method: MethodReference): Method = {
+        val name = method.getName.toString
+        val declaringClass = toJavaString(jvmTypeToLambdaNamingConvention(callGraph, bootstrapMethods, method.getDeclaringClass))
+        val returnType = toJavaString(jvmTypeToLambdaNamingConvention(callGraph, bootstrapMethods, method.getReturnType))
+        val indexes = 0 until method.getNumberOfParameters
+        val params = indexes.map(i ⇒ toJavaString(jvmTypeToLambdaNamingConvention(callGraph, bootstrapMethods, method.getParameterType(i))))
+
+        Method(name = name, declaringClass = declaringClass, returnType = returnType, parameterTypes = ArraySeq.from(params))
+    }
+
+    private def getBootstrapMethods(callGraph: CallGraph): Map[(String,Int), CGNode] =
+        val result = for {
+            node <- callGraph.asScala
+            if(node.getIR != null)
+            instruction <- node.getIR.getInstructions
+            if(instruction.isInstanceOf[SSAInvokeDynamicInstruction])
+            boostrapMethod = instruction.asInstanceOf[SSAInvokeDynamicInstruction].getBootstrap
+        } yield((node.getMethod.getDeclaringClass.getName.toString.replace('/','$').drop(1),boostrapMethod.getIndexInClassFile) -> node)
+        result.toMap
+
+    private def jvmTypeToLambdaNamingConvention(callGraph: CallGraph, bootstrapMethods: Map[(String,Int), CGNode], typeReference: com.ibm.wala.types.TypeReference): TypeReference =
+        if(typeReference.getName.toString.startsWith("Lwala/lambda$")) {
+            var className = typeReference.getName.toString.stripPrefix("Lwala/lambda$")
+            className = className.take(className.lastIndexOf('$'))
+
+            val boostrapMethodIndex = typeReference.getName.toString.drop(typeReference.getName.toString.lastIndexOf('$') + 1).toInt
+
+            callGraph.getClassHierarchy.lookupClass(typeReference) match {
+                case lambdaSummaryClass: LambdaSummaryClass =>
+                    val invokeInstruction = lambdaSummaryClass.getClass.getDeclaredField("invoke")
+                    invokeInstruction.setAccessible(true)
+                    val invokationInstruction = invokeInstruction.get(lambdaSummaryClass).asInstanceOf[SSAInvokeDynamicInstruction]
+                    bootstrapMethods.get((className,boostrapMethodIndex)) match {
+                        case Some(node) =>
+                            val method = node.getMethod
+                            val converted = JVMType.toLambdaNamingConvention(
+                                className = method.getDeclaringClass.getName.toString.substring(1),
+                                methodName = method.getName.toString,
+                                methodSignature = method.getDescriptor.toString,
+                                pc = invokationInstruction.getProgramCounter
+                            )
+                            TypeReference.findOrCreate(typeReference.getClassLoader, converted.substring(0, converted.length - 1))
+
+                        case None =>
+                            System.err.println(s"Cannot find call graph node for $invokationInstruction")
+                            typeReference
+                    }
+                case _ =>
+                    System.err.println(s"Cannot find lambda summary class for $typeReference")
+                    typeReference
+            }
+        } else {
+            typeReference
+        }
+
+
+    private def toJavaString(typeReference: TypeReference): String =
+        if (typeReference.isClassType) {
+            typeReference.getName.toString.drop(1).replace('/', '.')
+        } else if(typeReference.isArrayType) {
+            toJavaString(typeReference.getArrayElementType) + "[]"
+        } else {
+            JVMType.toJavaType(typeReference.getName.toString)
+        }
 }

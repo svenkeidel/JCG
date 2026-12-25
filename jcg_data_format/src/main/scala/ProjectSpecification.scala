@@ -1,23 +1,12 @@
 import java.io.File
-
-import coursier.Dependency
-import coursier.cache._
-import coursier.Fetch
-import coursier.maven.MavenRepository
-import coursier.Module
-import coursier.Resolution
-import coursier.core.ModuleName
-import coursier.core.Organization
-import coursier.core.ResolutionProcess
-import coursier.util.Task.sync
-import coursier.LocalRepositories
-import coursier.util.Gather
-import coursier.util.Task
+import coursier.*
 import play.api.libs.json.JsPath
 import play.api.libs.json.Json
 import play.api.libs.json.Reads
 import play.api.libs.json.OWrites
 import play.api.libs.json.Writes
+
+import java.nio.file.Path
 
 /**
  * Specifies a target project.
@@ -28,6 +17,7 @@ case class ProjectSpecification(
         name:                String,
         java:                Int,
         main:                Option[String],
+        compare_package:     Option[String],
         private val target:  String,
         private val cp:      Option[Array[ClassPathEntry]],
         jvm_args: Option[Array[String]]
@@ -40,7 +30,7 @@ case class ProjectSpecification(
      *               root directory.
      */
     def allClassPathEntryFiles(parent: File): Array[File] = {
-        cp.getOrElse(Array.empty).flatMap(_.getLocations.map { location ⇒
+        cp.getOrElse(Array.empty[ClassPathEntry]).flatMap(_.getLocations.map { location ⇒
             if (location.isAbsolute)
                 location
             else
@@ -109,21 +99,10 @@ object ClassPathEntry {
  */
 case class MavenClassPathEntry(org: String, id: String, version: String) extends ClassPathEntry {
     override def getLocations: Array[File] = {
-        val start = Resolution(Seq(Dependency(Module(Organization(org), ModuleName(id)), version)))
-        val repositories = Seq(LocalRepositories.ivy2Local, MavenRepository("https://repo1.maven.org/maven2"))
-        val fetch = ResolutionProcess.fetch(repositories, Cache.default.fetch)
-
-        import scala.concurrent.ExecutionContext.Implicits.global
-
-        val resolution = start.process.run(fetch).unsafeRun()
-        val r: Seq[Either[ArtifactError, File]] =
-            Gather[Task].gather(
-                resolution.artifacts().map(Cache.default.file(_).run)
-            ).unsafeRun()
-
-        assert(r.forall(_.isRight))
-
-        r.map(_.toOption.get).toArray
+        Fetch()
+            .addDependencies(Dependency(Module(Organization(org), ModuleName(id)), version))
+            .run()
+            .toArray[File]
     }
 }
 

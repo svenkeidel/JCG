@@ -23,5 +23,7 @@ result/
 jre.conf
 local.sbt
 */build.properties
+**/build.properties
 /fingerprints
 .*
+/jcg_dynamic_testadapter/src/main/resources/DynamicCG.so

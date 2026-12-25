@@ -1,17 +1,15 @@
-import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.PrintStream
-import java.io.Writer
-import scala.collection.JavaConverters._
+import scala.jdk.CollectionConverters.*
 import scala.collection.mutable
-import play.api.libs.json.Json
-
 import soot.G
 import soot.PackManager
 import soot.Scene
 import soot.SootMethod
+import soot.jimple.{DynamicInvokeExpr, InterfaceInvokeExpr, SpecialInvokeExpr, StaticInvokeExpr, VirtualInvokeExpr}
 import soot.options.Options
-import soot.util.backend.ASMBackendUtils
+
+import java.nio.file.Path
+import scala.collection.immutable.ArraySeq
 
 object SootJCGAdapter extends JavaTestAdapter {
 
@@ -23,39 +21,41 @@ object SootJCGAdapter extends JavaTestAdapter {
     val possibleAlgorithms: Array[String] = Array(CHA, RTA, VTA, Spark)
 
     val frameworkName: String = "Soot"
-    def serializeCG(
-        algorithm:      String,
-        inputDirPath:   String,
-        output:         Writer,
-        adapterOptions: AdapterOptions
-    ): Long = {
-        G.reset()
-        val mainClass = adapterOptions.getString("mainClass")
-        val classPath = adapterOptions.getStringArray("classPath")
-        val JDKPath = adapterOptions.getString("JDKPath")
-        val analyzeJDK = adapterOptions.getBoolean("analyzeJDK")
 
-        val o = G.v().soot_options_Options()
+    override type Configuration = soot.G
+
+    override def configure[A](
+         algorithm: String,
+         target: String,
+         mainClass: String,
+         classPath: Array[String],
+         javaVersion: Int,
+         jdkPath: Path,
+         analyzeJDK: Boolean)
+     (actionWithConfiguration: Configuration => A): A =
+        G.reset()
+        val g = G.v()
+        val o = g.soot_options_Options()
         o.set_whole_program(true)
         o.set_keep_line_number(true)
+        o.set_keep_offset(true)
         o.set_allow_phantom_refs(true)
         o.set_include_all(analyzeJDK)
 
-        // todo no-bodies-for-excluded in case of !analyzeJDK
+        val jreJars = JRELocation.getAllJREJars(jdkPath).map(_.toString)
 
-        val jreJars = JRELocation.getAllJREJars(JDKPath).map(_.getCanonicalPath)
-
-        if(analyzeJDK && algorithm == "CHA"){
-            o.set_process_dir((List(inputDirPath) ++ classPath ++ jreJars).asJava)
+        if (analyzeJDK && algorithm == "CHA") {
+            o.set_process_dir((List(target) ++ classPath ++ jreJars).asJava)
         } else {
-            o.set_process_dir((List(inputDirPath) ++ classPath).asJava)
+            o.set_process_dir((List(target) ++ classPath).asJava)
         }
 
         o.set_soot_classpath((classPath ++ jreJars).mkString(File.pathSeparator))
 
         o.set_output_format(Options.output_format_none)
 
-        o.setPhaseOption("jb", "use-original-names:true")
+        //        o.setPhaseOption("jb", "use-original-names:true")
+        o.setPhaseOption("jb", "model-lambdametafactory-namingstrategy:bytecodeoffset")
 
         o.setPhaseOption("cg", "safe-forname:false")
         o.setPhaseOption("cg", "safe-newinstance:false")
@@ -91,86 +91,87 @@ object SootJCGAdapter extends JavaTestAdapter {
             throw new IllegalArgumentException(s"unknown algorithm $algorithm")
         }
 
-        val out = new ByteArrayOutputStream()
-        G.v.out = new PrintStream(out)
-
-        val scene = Scene.v()
+        val scene = g.soot_Scene()
         scene.releaseCallGraph()
         scene.releaseReachableMethods()
         scene.releasePointsToAnalysis()
         scene.releaseActiveHierarchy()
         scene.releaseFastHierarchy()
 
-        val before = System.nanoTime
-        scene.loadNecessaryClasses()
-        // TODO SET ENTRYPOINTS?
-        PackManager.v().runPacks()
-        val after = System.nanoTime
-
-        val cg = scene.getCallGraph
-
-        val worklist = mutable.Queue(scene.getEntryPoints.asScala.toSeq: _*)
-        val processed = mutable.Set(worklist.toSeq: _*)
-
-        var reachableMethods = Set.empty[ReachableMethod]
-
-        while (worklist.nonEmpty) {
-            val currentMethod = worklist.dequeue()
-
-            var callSitesMap = Map.empty[(SootMethod, Int), Set[SootMethod]]
-            for (edge ← cg.edgesOutOf(currentMethod).asScala) {
-                val stmt = edge.srcStmt()
-
-                // e.g. null for finalize and no invoke for static initializers
-                val declaredMethod = if (stmt != null && stmt.containsInvokeExpr())
-                    stmt.getInvokeExpr.getMethod
-                else
-                    edge.tgt()
-
-                val lineNumber =
-                    if (stmt != null)
-                        stmt.getJavaSourceStartLineNumber
-                    else
-                        -1
-
-                val tgt = edge.tgt
-                val key =
-                    if (declaredMethod.getName == tgt.getName)
-                        declaredMethod → lineNumber
-                    else
-                        tgt → lineNumber
-
-                val tgts = callSitesMap.getOrElse(key, Set.empty)
-                callSitesMap = callSitesMap.updated(key, tgts + tgt)
-                if (!processed.contains(tgt)) {
-                    worklist += tgt
-                    processed += tgt
-                }
-            }
-
-            val callSites = callSitesMap.map {
-                case ((declaredTgt, line), tgts) ⇒
-                    // todo: would be good to have the PC
-                    CallSite(createMethodObject(declaredTgt), line, None, tgts.map(createMethodObject))
-            }.toSet
-
-            val method = createMethodObject(currentMethod)
-            reachableMethods += ReachableMethod(method, callSites)
+        try {
+            actionWithConfiguration(g)
+        } finally {
+            G.reset()
         }
 
-        output.write(Json.prettyPrint(Json.toJson(ReachableMethods(reachableMethods))))
+    override def parseClassFilesAndGenerateIR(configuration: Configuration): Unit =
+        configuration.soot_Scene().loadNecessaryClasses()
+        configuration.soot_PackManager().runBodyPacks()
 
-        G.reset()
+    override type CallGraph = soot.jimple.toolkits.callgraph.CallGraph
 
-        after - before
+    override def computeCallGraph(configuration: Configuration): CallGraph = {
+        configuration.soot_PackManager().runPacks()
+        configuration.soot_Scene().getCallGraph
     }
 
-    private def createMethodObject(method: SootMethod): Method = {
-        val name = method.getName
-        val declaringClass = ASMBackendUtils.toTypeDesc(method.getDeclaringClass.getType)
-        val returnType = ASMBackendUtils.toTypeDesc(method.getReturnType)
-        val paramTypes = method.getParameterTypes.asScala.map(ASMBackendUtils.toTypeDesc).toList
+    override def computeCallGraphWithOnTheFlyIR(configuration: Configuration): CallGraph = {
+        configuration.soot_Scene().loadNecessaryClasses()
+        configuration.soot_PackManager().runPacks()
+        configuration.soot_Scene().getCallGraph
+    }
 
-        Method(name, declaringClass, returnType, paramTypes)
+    override def callGraphToJCG(configuration: Configuration, sootCallGraph: CallGraph): mutable.Map[Method, mutable.Map[CallSite, mutable.Set[CallTarget]]] = {
+        val jcgCallGraph = mutable.Map.empty[Method, mutable.Map[CallSite, mutable.Set[CallTarget]]]
+
+        for (edge <- sootCallGraph.asScala) {
+
+            val caller = sootMethodToJCGMethod(edge.src())
+
+            val stmt = edge.srcStmt()
+
+            // e.g. null for finalize and no invoke for static initializers
+            val (callType,declaredTarget) = if (stmt != null && stmt.containsInvokeExpr())
+                (stmt.getInvokeExpr match {
+                    case _: VirtualInvokeExpr => CallType.InvokeVirtual
+                    case _: StaticInvokeExpr => CallType.InvokeStatic
+                    case _: InterfaceInvokeExpr => CallType.InvokeInterface
+                    case _: SpecialInvokeExpr => CallType.InvokeSpecial
+                    case _: DynamicInvokeExpr => CallType.InvokeDynamic
+                },
+                stmt.getInvokeExpr.getMethod)
+            else
+                (CallType.Unclassified,edge.tgt())
+
+            val lineNumber =
+                if (stmt != null)
+                    stmt.getJavaSourceStartLineNumber
+                else
+                    -1
+
+            val callSite = CallSite(
+                callType,
+                declaredTarget = sootMethodToJCGMethod(declaredTarget),
+                line = lineNumber,
+                pc = None
+            )
+
+            val target = sootMethodToJCGMethod(edge.tgt)
+
+            val callSiteMap = jcgCallGraph.getOrElseUpdate(caller, mutable.Map.empty)
+            val targets = callSiteMap.getOrElseUpdate(callSite, mutable.Set.empty)
+            targets += CallTarget(target)
+        }
+
+        jcgCallGraph
+    }
+
+    private def sootMethodToJCGMethod(method: SootMethod): Method = {
+        val name = method.getName
+        val declaringClass = method.getDeclaringClass.getType.toString
+        val returnType = method.getReturnType.toString
+        val paramTypes = method.getParameterTypes.asScala.map(_.toString)
+
+        Method(name = name, declaringClass = declaringClass, returnType = returnType, parameterTypes = ArraySeq.from(paramTypes))
     }
 }

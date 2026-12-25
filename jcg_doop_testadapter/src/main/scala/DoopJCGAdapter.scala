@@ -1,30 +1,12 @@
-
-import java.io.File
-import java.io.Writer
-import java.net.URL
-import java.nio.file.Files
-
-import scala.collection.compat.immutable
+import java.nio.file.{Files, Path, Paths}
 import scala.collection.mutable
 import scala.io.Source
-import scala.sys.process.Process
-
 import org.apache.commons.io.FileUtils
-import play.api.libs.json.Json
-import play.api.libs.json.JsValue
+import play.api.libs.json.JsNull
 
-import org.opalj.br.ClassFile
-import org.opalj.br.FieldType
-import org.opalj.br.FieldTypes
-import org.opalj.br.MethodDescriptor
-import org.opalj.br.ObjectType
-import org.opalj.br.ReferenceType
-import org.opalj.br.ReturnType
-import org.opalj.br.analyses.Project
-import org.opalj.br.analyses.SomeProject
-import org.opalj.br.instructions.Instruction
-import org.opalj.br.instructions.INVOKEDYNAMIC
-import org.opalj.br.instructions.MethodInvocationInstruction
+import java.util.UUID
+import scala.collection.compat.immutable.ArraySeq
+import scala.util.{Random, Using}
 
 /**
  * This is an experimental stage [[JavaTestAdapter]] as it is not possible to run Doop without
@@ -36,192 +18,196 @@ import org.opalj.br.instructions.MethodInvocationInstruction
  */
 object DoopAdapter extends JavaTestAdapter {
 
-    val possibleAlgorithms: Array[String] = Array("context-insensitive")
     val frameworkName: String = "Doop"
 
-    private def createJsonRepresentation(
-        doopEdges: Source, doopReachable: Source, tgtJar: File, jreDir: File, output: Writer
-    ): Unit = {
-        implicit val p: Project[URL] = Project(Array(tgtJar, jreDir), Array.empty[File])
+    val possibleAlgorithms: Array[String] = Array(
+        "0-CFA",
+        "0-CFA-REFLECTION",
+        "1-CFA",
+        "1-CFA+HEAP",
+        "1OBJ-CFA",
+        "1OBJ-CFA+HEAP",
+        "1TYP-CFA",
+        "1TYP-CFA+HEAP",
+        "1OBJ-1TYP-CFA+HEAP"
+//        No idea what these are. I can't find documentation
+//        "types-only",
+//        "adaptive-2-object-sensitive+heap",
+//        "context-insensitive-plus",
+//        "context-insensitive-plusplus",
+//        "basic-only",
+//        "blacklist-1-object-sensitive+heap",
+//        "data-flow",
+//        "dependency-analysis",
+//        "fully-guided-context-sensitive",
+//        "micro",
+//        "oracular-precision",
+//        "oracular-scalability",
+//        "partitioned-2-object-sensitive+heap",
+//        "selective-2-object-sensitive+heap",
+//        "sound-may-point-to",
+//        "sticky-2-object-sensitive",
+//        "types-only",
+//        "xtractor"
+    )
 
-        val callGraph = extractDoopCG(doopEdges, doopReachable)
-
-        val reachableMe: ReachableMethods = convertToReachableMethods(callGraph)
-
-        val callSitesJson: JsValue = Json.toJson(reachableMe)
-
-        output.write(Json.prettyPrint(callSitesJson))
-    }
-
-    private def resolveBridgeMethod(
-        bridgeMethod: org.opalj.br.Method
-    )(implicit classFile: ClassFile, p: SomeProject): org.opalj.br.Method = {
-        val methods = classFile.findMethod(bridgeMethod.name).filter { m ⇒
-            !m.isBridge && (m.returnType match {
-                case rt: ReferenceType ⇒ p.classHierarchy.isSubtypeOf(
-                    rt, bridgeMethod.returnType.asReferenceType
-                )
-                case rt ⇒ rt == bridgeMethod.returnType
-            })
-        }
-        assert(methods.size == 1)
-        methods.head
-    }
-
-    private def computeCallSite(
-        declaredTgt:  String,
-        number:       Int,
-        tgts:         Set[String],
-        callerMethod: Method,
-        callerOpal:   org.opalj.br.Method
-    )(implicit
-        classFile: ClassFile,
-      project: SomeProject): CallSite = {
-        assert(tgts.nonEmpty)
-        val firstTgt = toMethod(tgts.head)
-        val tgtReturnType = ReturnType(firstTgt.returnType)
-        val tgtParamTypes: FieldTypes = immutable.ArraySeq(firstTgt.parameterTypes.map(FieldType.apply): _*)
-        val tgtMD = MethodDescriptor(tgtParamTypes, tgtReturnType)
-        val split = declaredTgt.split("""\.""")
-        val declaredType = s"L${split.slice(0, split.size - 1).mkString("/")};"
-        val name = split.last.replace("'", "")
-        val tgtMethods = tgts.map(toMethod)
-        // todo what abot <clinit> etc where no call is in the bytecode
-        val declObjType = FieldType(declaredType)
-
-        val getInstr: PartialFunction[Instruction, Instruction] = {
-            // todo what about lambdas?
-            case instr: MethodInvocationInstruction if (
-                instr.name == name &&
-                    (instr.declaringClass == declObjType ||
-                        declObjType == ObjectType.Object && instr.declaringClass.isArrayType)
-                ) ⇒ instr //&& instr.declaringClass == FieldType(declaredType) ⇒ instr // && instr.methodDescriptor == tgtMD ⇒ instr
-            case instr: INVOKEDYNAMIC ⇒ instr
-                //throw new Error()
+    private def algorithmToDoopAnalysis(algorithm: String): String =
+        algorithm match {
+            case "0-CFA" | "0-CFA-REFLECTION" => "context-insensitive"
+            case "1-CFA"                      => "1-call-site-sensitive"
+            case "1-CFA+HEAP"                 => "1-call-site-sensitive+heap"
+            case "1OBJ-CFA"                   => "1-object-sensitive"
+            case "1OBJ-CFA+HEAP"              => "1-object-sensitive+heap"
+            case "1TYP-CFA"                   => "1-type-sensitive"
+            case "1TYP-CFA+HEAP"              => "1-type-sensitive+heap"
+            case "1OBJ-1TYP-CFA+HEAP"         => "1-object-1-type-sensitive+heap"
+            case _ => throw IllegalArgumentException(s"Unknown call graph algorithm $algorithm")
         }
 
-        val calls = callerOpal.body.get.collect(getInstr)
+    override def warmup(algorithm: String, inputDirPath: String, adapterOptions: AdapterOptions): AnalysisResult = AnalysisResult.Success(JsNull)
+    override def measureTime(algorithm: String, inputDirPath: String, adapterOptions: AdapterOptions): AnalysisResult =
+        val mainClass = adapterOptions.getString("mainClass")
+        val classPath = adapterOptions.getStringArray("classPath")
+        val javaVersion = adapterOptions.getInt("javaVersion")
+        val jdkPath = adapterOptions.getPath("JDKPath")
+        val analyzeJDK = adapterOptions.getBoolean("analyzeJDK")
+        val target = adapterOptions.getString("target")
 
-        if (calls.size <= number && callerOpal.isBridge) {
-            computeCallSite(declaredTgt, number, tgts, callerMethod, resolveBridgeMethod(callerOpal))
-        } else {
-            assert(calls.size > number)
-            val pc = calls(number).pc
-            val lineNumber = callerOpal.body.get.lineNumber(pc)
+        configure(algorithm, target, mainClass, classPath, javaVersion, jdkPath, analyzeJDK) { configuration =>
+            parseClassFilesAndGenerateIR(configuration)
+            val callGraph = computeCallGraph(configuration)
 
-            CallSite(
-                firstTgt.copy(declaringClass = declaredType),
-                lineNumber.getOrElse(-1),
-                Some(pc),
-                tgtMethods
-            )
-        }
-    }
+            val factsGenerationTime = Time.fromNanoseconds(Files.readString(callGraph.database.resolve("facts-generation-time.txt")).toLong)
+            val analysisExecutionTime = Time.fromNanoseconds(Files.readString(callGraph.database.resolve("analysis-execution-time.txt")).toLong)
 
-    private def convertToReachableMethods(
-        callGraph: Map[String, Map[(String, Int), Set[String]]]
-    )(implicit project: Project[URL]): ReachableMethods = {
-        var reachableMethods = Set.empty[ReachableMethod]
-        var reachableMethodsSet = Set.empty[Method]
-
-        for {
-            (caller, callSites) ← callGraph
-        } {
-            val callerMethod = toMethod(caller)
-            reachableMethodsSet += callerMethod
-            var resultingCallSites = Set.empty[CallSite]
-            project.classFile(toObjectType(callerMethod.declaringClass)) match {
-                case Some(cf) ⇒
-                    implicit val classFile: ClassFile = cf
-                    val returnType = ReturnType(callerMethod.returnType)
-                    val parameterTypes: FieldTypes = scala.collection.compat.immutable.ArraySeq(callerMethod.parameterTypes.map(FieldType.apply): _*)
-                    val md = MethodDescriptor(parameterTypes, returnType)
-
-                    cf.findMethod(callerMethod.name, md) match {
-                        case Some(callerOpal) if callerOpal.body.isDefined ⇒
-                            for (((declaredTgt, number), tgts) ← callSites) {
-                                try {
-                                    resultingCallSites += computeCallSite(
-                                        declaredTgt, number, tgts, callerMethod, callerOpal
-                                    )
-                                } catch {
-                                    case _: AssertionError ⇒
-                                        println(s"Callsite not found: $declaredTgt/$number in $callerMethod")
-                                }
-
-                            }
-                        case _ ⇒
-                        // todo
-                        //throw new IllegalArgumentException()
-                    }
-                case None ⇒
-            }
-            reachableMethods += ReachableMethod(callerMethod, resultingCallSites)
+            AnalysisResult.irGenerationAndCallGraphComputationTime(irGeneration = factsGenerationTime, callGraphComputation = analysisExecutionTime)
         }
 
-        for {
-            (_, callSites) ← callGraph
-            (_, tgts) ← callSites
-            tgt ← tgts
-        } {
-            val calleeMethod = toMethod(tgt)
-            if (!reachableMethodsSet.contains(calleeMethod)) {
-                reachableMethodsSet += calleeMethod
-                reachableMethods += ReachableMethod(calleeMethod, Set.empty)
-            }
-        }
-        ReachableMethods(reachableMethods)
-    }
+    override type Configuration = DoopConfiguration
+    case class DoopConfiguration(args: Array[String], analysisId: UUID, inputJars: Array[String], outDir: Path)
 
-    private def extractDoopCG(
-        doopEdges: Source, doopReachable: Source
-    ): Map[String, Map[(String, Int), Set[String]]] = {
-        val callGraph = mutable.Map.empty[String, mutable.Map[(String, Int), mutable.Set[String]]].withDefault(_ ⇒ mutable.OpenHashMap.empty.withDefault(_ ⇒ mutable.Set.empty))
+    override def configure[A](
+         algorithm: String,
+         target: String,
+         mainClass: String,
+         classPath: Array[String],
+         javaVersion: Int,
+         jdkPath: Path,
+         analyzeJDK: Boolean)
+    (actionWithConfiguration: Configuration => A): A =
+        val env = System.getenv
+        assert(env.containsKey("DOOP_HOME"))
+        val doopHome = Paths.get(env.get("DOOP_HOME"))
+        assert(Files.exists(doopHome))
+        assert(Files.isDirectory(doopHome))
 
-        for (line ← doopEdges.getLines()) {
-            val Array(_, callerDeclaredTgtNumber, _, tgtStr) = line.split("\t")
-            try {
-                val (callerStr, declaredTgt, numberString) =
-                    if (callerDeclaredTgtNumber.contains("native ")) {
-                        val Array(callerStr, declaredTgt) = callerDeclaredTgtNumber.split("/")
-                        (callerStr, declaredTgt, "0")
-                    } else if ("<main-thread-init>/0" == callerDeclaredTgtNumber) {
-                        ("<java.lang.Thread: java.lang.Thread currentThread()>", "java.lang.Thread.<init>", "0")
-                    } else if ("<thread-group-init>/0" == callerDeclaredTgtNumber) {
-                        ("<java.lang.Thread: java.lang.Thread currentThread()>", "java.lang.ThreadGroup.<init>", "0")
-                    } else {
-                        val Array(callerStr, declaredTgt, numberString) = callerDeclaredTgtNumber.split("/")
-                        (callerStr, declaredTgt, numberString)
-                    }
-                val caller = callerStr.slice(1, callerStr.length - 1)
-                val tgt = tgtStr.slice(1, tgtStr.length - 1)
-                val number = numberString.toInt
-                // there is at most one occurrence per line
+        assert(env.containsKey("DOOP_OUT"))
+        val doopOut = Paths.get(env.get("DOOP_OUT"))
+        Files.createDirectories(doopOut)
 
-                val currentCallsites = callGraph(caller)
-                val callSite = declaredTgt → number
-                val currentCallees = currentCallsites(callSite)
+        val analysisId: UUID = UUID.randomUUID()
+        val outDir = doopOut.resolve(analysisId.toString)
 
-                currentCallees += tgt
-                currentCallsites += (callSite → currentCallees)
-                callGraph += (caller → currentCallsites)
-            } catch {
-                case _: Throwable ⇒
-                    println()
+        try {
+            var args = Array(
+                "--analysis", algorithmToDoopAnalysis(algorithm))
+                ++ (if (algorithm.contains("REFLECTION")) Array("--reflection") else Array.empty[String])
+                ++ Array(
+                "--timeout", "1440",
+                "--platform", s"java_$javaVersion",
+                "--use-local-java-platform", jdkPath.toAbsolutePath.toString)
+
+            if (analyzeJDK) {
+                args ++= JRELocation.getAllJREJars(jdkPath).map(_.toString)
             }
 
-        }
-        doopEdges.close()
+            if (mainClass != null)
+                args ++= Array("--main", mainClass)
 
-        for (line ← doopReachable.getLines()) {
-            val tgt = line.slice(1, line.length - 1)
-            if (!callGraph.contains(tgt))
-                callGraph += (tgt → mutable.Map.empty)
-        }
-        doopReachable.close()
+            println(args.mkString(" "))
 
-        callGraph.map { case (k, v) ⇒ k → v.map { case (k, v) ⇒ k → v.toSet }.toMap }.toMap
+            actionWithConfiguration(DoopConfiguration(args = args, analysisId = analysisId,  inputJars = Array(target) ++ classPath, outDir = outDir))
+
+        } finally {
+            FileUtils.deleteDirectory(outDir.toFile)
+        }
+
+    override def parseClassFilesAndGenerateIR(configuration: Configuration): Unit =
+        org.clyze.doop.Main.main2((configuration.args ++ Array("--facts-only", "--id", configuration.analysisId.toString, "-i") ++ configuration.inputJars)*)
+
+    override type CallGraph = DoopCallGraph
+    case class DoopCallGraph(database: Path, methodInvocationLinesCSV: Path, callGraphCSV: Path)
+
+    override def computeCallGraph(configuration: Configuration): CallGraph =
+        org.clyze.doop.Main.main2((
+            configuration.args ++
+            Array("--id", configuration.analysisId.toString,
+                  "--input-id", configuration.analysisId.toString)
+        )*)
+        val database = configuration.outDir.resolve("database")
+        val callGraphCsv = database.resolve("CallGraphEdge.csv")
+        val methodInvocationLinesCsv = database.resolve("MethodInvocation-Line.facts")
+        DoopCallGraph(database, methodInvocationLinesCsv, callGraphCsv)
+
+    override def computeCallGraphWithOnTheFlyIR(configuration: Configuration): CallGraph = {
+        parseClassFilesAndGenerateIR(configuration)
+        computeCallGraph(configuration)
     }
+
+    override def callGraphToJCG(configuration: Configuration, callGraph: DoopCallGraph): mutable.Map[Method, mutable.Map[CallSite, mutable.Set[CallTarget]]] =
+        Using.Manager { use =>
+            val methodInvocationCsv = use(Source.fromFile(callGraph.methodInvocationLinesCSV.toFile))
+            val methodInvocationLines: Map[String, Int] =
+                methodInvocationCsv.getLines().map { methodInvocationLineNumber =>
+                    val Array(methodInvocation, lineNumber) = methodInvocationLineNumber.split("\t")
+                    (methodInvocation -> lineNumber.toInt)
+                }.toMap
+
+
+            val callGraphCsv = use(Source.fromFile(callGraph.callGraphCSV.toFile))
+            val jcgCallGraph = mutable.Map.empty[Method, mutable.Map[CallSite, mutable.Set[CallTarget]]]
+
+            for (line <- callGraphCsv.getLines()) {
+                val Array(_, callerDeclaredTgtNumber, _, tgtStr) = line.split("\t")
+                try {
+                    val (callerStr, declaredTgtStr, numberString) =
+                        if (callerDeclaredTgtNumber.contains("native ")) {
+                            val Array(callerStr, declaredTgt) = callerDeclaredTgtNumber.split("/")
+                            val Array(declardTargetClass, declaredTargetReturnType, declaredTargetMethodSig) = declaredTgt.slice(declaredTgt.indexOf("<") + 1, declaredTgt.indexOf(">")).split(' ')
+                            val declaredTarget = declardTargetClass.stripSuffix(":") + "." + declaredTargetMethodSig.split('(')(0)
+                            (callerStr, declaredTarget, "0")
+                        } else if ("<main-thread-init>/0" == callerDeclaredTgtNumber) {
+                            ("<java.lang.Thread: java.lang.Thread currentThread()>", "java.lang.Thread.<init>", "0")
+                        } else if ("<thread-group-init>/0" == callerDeclaredTgtNumber) {
+                            ("<java.lang.Thread: java.lang.Thread currentThread()>", "java.lang.ThreadGroup.<init>", "0")
+                        } else if (callerDeclaredTgtNumber.startsWith("<register-finalize")) {
+                            val array = callerDeclaredTgtNumber.drop("<register-finalize ".length).dropRight("  >".length).split("/")
+                            (array(array.length - 3), array(array.length - 2), array(array.length - 1))
+                        } else {
+                            val Array(callerStr, declaredTgt, numberString) = callerDeclaredTgtNumber.split("/")
+                            (callerStr, declaredTgt, numberString)
+                        }
+
+                    val caller = toMethod(callerStr.slice(1, callerStr.length - 1))
+
+                    val (declaredClass, declaredMethodName) = declaredTgtStr.splitAt(declaredTgtStr.lastIndexOf("."))
+                    //                val declaredTarget = Method(declaringClass = declaredClass, name = declaredMethodName.drop(1), returnType = "<undefined>", parameterTypes = ArraySeq.empty)
+                    val declaredTarget = Method(declaringClass = "", name = "", returnType = "", parameterTypes = ArraySeq.empty)
+                    val line = methodInvocationLines.getOrElse(callerDeclaredTgtNumber, -1)
+                    val callSite = CallSite(callType = CallType.Unclassified, declaredTarget = declaredTarget, line = line, pc = None)
+
+                    val target = toMethod(tgtStr.slice(1, tgtStr.length - 1))
+
+                    val currentCallsites = jcgCallGraph.getOrElseUpdate(caller, mutable.Map.empty)
+                    val targets = currentCallsites.getOrElseUpdate(callSite, mutable.Set.empty)
+                    targets += CallTarget(target)
+                } catch {
+                    case e: Throwable ⇒ println(e)
+                }
+            }
+
+            jcgCallGraph
+        }.get
 
     private def toMethod(methodStr: String): Method = {
         """([^:]+): ([^ ]+) ([^\(]+)\(([^\)]*)\)""".r.findFirstMatchIn(methodStr) match {
@@ -231,101 +217,13 @@ object DoopAdapter extends JavaTestAdapter {
                 val name = m.group(3)
                 val params = if (m.group(4).isEmpty) Array.empty[String] else m.group(4).split(",")
                 Method(
-                    name, toJVMType(declClass), toJVMType(returnType), params.map(toJVMType).toList
+                    declaringClass = declClass,
+                    name = name,
+                    returnType = returnType,
+                    parameterTypes = ArraySeq.unsafeWrapArray(params)
                 )
             case None ⇒ throw new IllegalArgumentException()
         }
     }
 
-    private def toJVMType(t: String): String = {
-        if (t.endsWith("[]"))
-            s"[${toJVMType(t.substring(0, t.length - 2))}"
-        else t match {
-            case "byte"    ⇒ "B"
-            case "short"   ⇒ "S"
-            case "int"     ⇒ "I"
-            case "long"    ⇒ "J"
-            case "float"   ⇒ "F"
-            case "double"  ⇒ "D"
-            case "boolean" ⇒ "Z"
-            case "char"    ⇒ "C"
-            case "void"    ⇒ "V"
-            case _         ⇒ s"L${t.replace(".", "/")};"
-
-        }
-    }
-
-    private def toObjectType(jvmRefType: String): ObjectType = {
-        assert(jvmRefType.length > 2)
-        ObjectType(jvmRefType.substring(1, jvmRefType.length - 1))
-    }
-
-    override def serializeCG(
-        algorithm:      String,
-        inputDirPath:   String,
-        output:         Writer,
-        adapterOptions: AdapterOptions
-    ): Long = {
-        val env = System.getenv
-
-        val mainClass = adapterOptions.getString("mainClass")
-        val classPath = adapterOptions.getStringArray("classPath")
-        val JDKPath = adapterOptions.getString("JDKPath")
-        val analyzeJDK = adapterOptions.getBoolean("analyzeJDK")
-
-        assert(env.containsKey("DOOP_HOME"))
-        val doopHome = new File(env.get("DOOP_HOME"))
-        assert(doopHome.exists())
-        assert(doopHome.isDirectory)
-
-        val doopPlatformDirs = Files.createTempDirectory(null).toFile
-        val doopJDKPath = new File(doopPlatformDirs, "JREs/jre1.8/lib/")
-        doopJDKPath.mkdirs()
-        FileUtils.copyDirectory(new File(JDKPath), doopJDKPath)
-
-        val outDir = Files.createTempDirectory(null).toFile
-
-        assert(algorithm == "context-insensitive")
-
-        var args = Array("./doop", "-a", "context-insensitive", "-t", "1440", "--platform", "java_8", "-i", inputDirPath) ++ classPath
-        if (analyzeJDK) {
-           args ++= JRELocation.getAllJREJars(JDKPath).map(_.getCanonicalPath)
-        }
-
-        // args ++= Array("--reflection-classic")
-
-        if (mainClass != null)
-            args ++= Array("--main", mainClass)
-
-        val status = Process(Array("./gradlew", "tasks"), Some(doopHome)).!
-        if (status != 0)
-            throw new RuntimeException("failed to run doop")
-
-        val before = System.nanoTime()
-
-        Process(
-            args,
-            Some(doopHome),
-            "DOOP_HOME" → doopHome.getAbsolutePath,
-            "DOOP_OUT" → outDir.getAbsolutePath,
-            "DOOP_PLATFORMS_LIB" → doopPlatformDirs.getAbsolutePath
-        ).!
-
-        val after = System.nanoTime()
-
-        val cgCsv = new File(doopHome, "last-analysis/CallGraphEdge.csv")
-        val rmCsv = new File(doopHome, "last-analysis/Reachable.csv")
-        createJsonRepresentation(
-            Source.fromFile(cgCsv),
-            Source.fromFile(rmCsv),
-            new File(inputDirPath),
-            new File(JDKPath),
-            output
-        )
-
-        FileUtils.deleteDirectory(doopPlatformDirs)
-        FileUtils.deleteDirectory(outDir)
-
-        after - before
-    }
 }

@@ -3,16 +3,7 @@ import lib.annotations.callgraph.DirectCalls
 import lib.annotations.callgraph.IndirectCall
 import lib.annotations.callgraph.IndirectCalls
 import org.opalj.br
-import org.opalj.br.Annotation
-import org.opalj.br.AnnotationValue
-import org.opalj.br.ArrayValue
-import org.opalj.br.ClassValue
-import org.opalj.br.ElementValuePair
-import org.opalj.br.IntValue
-import org.opalj.br.ObjectType
-import org.opalj.br.StringValue
-import org.opalj.br.Type
-import org.opalj.br.VoidType
+import org.opalj.br.{Annotation, AnnotationValue, ArrayValue, ClassType, ClassTypes, ClassValue, ElementValuePair, IntValue, StringValue, Type, VoidType}
 import org.opalj.br.analyses.SomeProject
 
 /**
@@ -23,16 +14,16 @@ import org.opalj.br.analyses.SomeProject
  */
 object AnnotationHelper {
 
-    // ObjectTypes of the annotations:
+    // ClassType of the annotations:
 
     val DirectCallAnnotationType =
-        ObjectType(classOf[DirectCall].getName.replace(".", "/"))
+        ClassType(classOf[DirectCall].getName.replace(".", "/"))
     val DirectCallsAnnotationType =
-        ObjectType(classOf[DirectCalls].getName.replace(".", "/"))
+        ClassType(classOf[DirectCalls].getName.replace(".", "/"))
     val IndirectCallAnnotationType =
-        ObjectType(classOf[IndirectCall].getName.replace(".", "/"))
+        ClassType(classOf[IndirectCall].getName.replace(".", "/"))
     val IndirectCallsAnnotationType =
-        ObjectType(classOf[IndirectCalls].getName.replace(".", "/"))
+        ClassType(classOf[IndirectCalls].getName.replace(".", "/"))
 
     /**
      * Returns all [[DirectCall]] annotations referred by this annotation.
@@ -121,13 +112,12 @@ object AnnotationHelper {
     /**
      * For the given `annotation`, it retrieves the parameterTypes specified in the annotation.
      */
-    def getParameterList(annotation: Annotation): List[Type] = { //@DirectCall -> Seq[FieldType]
+    def getParameterList(annotation: Annotation): Array[Type] = { //@DirectCall -> Seq[FieldType]
         val av = annotation.elementValuePairs collectFirst {
             case ElementValuePair("parameterTypes", ArrayValue(ab)) ⇒
-                ab.toIndexedSeq.map(ev ⇒
-                    ev.asInstanceOf[ClassValue].value)
+                ab.map(ev ⇒ ev.asInstanceOf[ClassValue].value).toArray[Type]
         }
-        av.getOrElse(List()).toList
+        av.getOrElse(Array.empty[Type])
     }
 
     /**
@@ -136,7 +126,7 @@ object AnnotationHelper {
     def getResolvedTargets(annotation: Annotation)(implicit p: SomeProject): List[String] = {
         val av = annotation.elementValuePairs collectFirst {
             case ElementValuePair("resolvedTargets", ArrayValue(ab)) ⇒
-                ab.toIndexedSeq.map(_.asInstanceOf[StringValue].value)
+                ab.map(elementValue => JVMType.toJavaType(elementValue.asInstanceOf[StringValue].value))
         }
 
         av.getOrElse(List()).toList
@@ -148,7 +138,7 @@ object AnnotationHelper {
     def getProhibitedTargets(annotation: Annotation)(implicit p: SomeProject): List[String] = {
         val av = annotation.elementValuePairs collectFirst {
             case ElementValuePair("prohibitedTargets", ArrayValue(ab)) ⇒
-                ab.toIndexedSeq.map(_.asInstanceOf[StringValue].value)
+                ab.map(elementValue => JVMType.toJavaType(elementValue.asInstanceOf[StringValue].value))
         }
 
         av.getOrElse(List()).toList
