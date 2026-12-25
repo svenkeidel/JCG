@@ -630,6 +630,8 @@ void JNICALL MethodEntryEdges(jvmtiEnv *jvmti, JNIEnv* jni, jthread thread, jmet
     jvmtiError err = jvmti->GetFrameLocation(nullptr, 1, &edge.caller, &edge.pc);
     if (err == JVMTI_ERROR_NO_MORE_FRAMES)
         return; // called by the JVM or by native code without a Java caller
+    if (err == JVMTI_ERROR_WRONG_PHASE)
+        return; // the JVM is starting or has ended
     if (err != JVMTI_ERROR_NONE) {
         std::cerr << "JVMTI Agent - MethodEntry: cannot get the caller: error " << err << std::endl;
         return;
