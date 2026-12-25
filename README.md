@@ -60,6 +60,10 @@ against the test suite. Currently, the adapter supports Soot's CHA, RTA, 0-CFA (
 
 - **jcg_dynamic_testadapter** accommodates an adapter that allows to generate dynamic call graphs using a
 JVM agent to dynamicall record calls.
+  The agent (`DynamicCG.cpp`, built with `make` in its directory) records the call tree, i.e. the stack trace of every
+  call. For programs that make billions of calls, such as the DaCapo benchmarks, it can record only the edges:
+  `java -XX:-ClassUnloading -agentpath:<path>/DynamicCG.so=edges=<file>.csv.gz ...` writes the call graph in the CSV
+  format of `ReachableMethods.writeCsv` when the JVM exits, with line = pc + 1, so no preprocessed class files are needed.
 
 ### JavaScript Test Adapters
 

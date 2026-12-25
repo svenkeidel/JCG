@@ -6,7 +6,10 @@
 #include <string.h>
 
 #include <map>
+#include <mutex>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include <algorithm>
 #include <iostream>
@@ -21,6 +24,7 @@ using namespace std::string_view_literals;
 
 static jvmtiEnv *jvmti = NULL;
 static char *call_graph_file_name = NULL;
+static bool edges_mode = false; // see MethodEntryEdges
 jthrowable stack_overflow_throwable;
 jmethodID methodHandleNativesLinkCallSite;
 static std::unordered_map<std::string, std::string> closure_renaming;
@@ -499,7 +503,7 @@ void add_closure_renaming(std::string jvm_internal_closure_name, jvmtiFrameInfo 
 
                 std::string closure_name = class_name + "_" + method_name + "_" + method_signature + "_" + std::to_string(invoke_dynamic.location) + "$$Lambda";
 
-                std::cout << "Rename " << jvm_internal_closure_name << " to " << closure_name << std::endl;
+                if (!edges_mode) std::cout << "Rename " << jvm_internal_closure_name << " to " << closure_name << std::endl;
 
                 closure_renaming[jvm_internal_closure_name] = closure_name;
 
@@ -585,8 +589,251 @@ void JNICALL MethodEntry(jvmtiEnv *jvmti, JNIEnv* jni, jthread thread, jmethodID
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Edges mode (agent option "edges=<file>.csv.gz").
+//
+// The call tree of the default mode stores the stack trace of every method call. That is too expensive for programs that
+// make billions of calls, e.g., the DaCapo benchmarks. The edges mode only records the set of edges
+// (caller, pc of the call site, callee) and writes it in the CSV format of JCG (see ReachableMethods.writeCsv).
+// The call type and the declared target of a call site are read from the bytecode of the loaded caller. They are empty
+// if the instruction at the pc is not an invoke instruction (e.g., an edge to a static initializer or to a class loader)
+// and the declared target of an invokedynamic instruction is empty, too.
+// The line of a call site is always pc + 1 (-1 in native methods), such that the class files of the program and the JDK
+// do not need to be preprocessed.
+
+struct Edge {
+    jmethodID caller;
+    jlocation pc;
+    jmethodID callee;
+
+    bool operator==(const Edge& other) const = default;
+};
+
+struct Edge_Hash {
+    size_t operator()(const Edge& e) const noexcept {
+        size_t h = reinterpret_cast<size_t>(e.caller) * 0x9e3779b97f4a7c15ull;
+        h = (h ^ (h >> 32) ^ static_cast<size_t>(e.pc)) * 0xbf58476d1ce4e5b9ull;
+        h = (h ^ (h >> 32) ^ reinterpret_cast<size_t>(e.callee)) * 0x94d049bb133111ebull;
+        return h ^ (h >> 31);
+    }
+};
+
+static bool edges_written = false;
+static std::unordered_set<Edge, Edge_Hash> edge_pool;
+
+// The edges that this thread recorded recently, such that most calls neither lock nor access the shared set.
+static constexpr size_t edge_cache_size = 4096;
+static thread_local std::vector<Edge> edge_cache;
+
+void JNICALL MethodEntryEdges(jvmtiEnv *jvmti, JNIEnv* jni, jthread thread, jmethodID method) {
+    Edge edge{nullptr, -1, method};
+    jvmtiError err = jvmti->GetFrameLocation(nullptr, 1, &edge.caller, &edge.pc);
+    if (err == JVMTI_ERROR_NO_MORE_FRAMES)
+        return; // called by the JVM or by native code without a Java caller
+    if (err != JVMTI_ERROR_NONE) {
+        std::cerr << "JVMTI Agent - MethodEntry: cannot get the caller: error " << err << std::endl;
+        return;
+    }
+
+    if (edge_cache.empty())
+        edge_cache.resize(edge_cache_size, Edge{nullptr, -1, nullptr});
+    Edge& cached = edge_cache[Edge_Hash()(edge) % edge_cache_size];
+    if (cached == edge)
+        return;
+    cached = edge;
+
+    std::lock_guard<std::mutex> lock(method_entry_mutex);
+    if (!edges_written)
+        edge_pool.insert(edge);
+}
+
+// Converts the type descriptor at the position pos to Java notation and advances pos.
+static std::string to_java_type(const std::string& descriptor, size_t& pos) {
+    std::string dimensions;
+    while (descriptor.at(pos) == '[') {
+        dimensions += "[]";
+        pos++;
+    }
+    std::string type;
+    char kind = descriptor[pos++];
+    switch (kind) {
+        case 'B': type = "byte"; break;
+        case 'C': type = "char"; break;
+        case 'D': type = "double"; break;
+        case 'F': type = "float"; break;
+        case 'I': type = "int"; break;
+        case 'J': type = "long"; break;
+        case 'S': type = "short"; break;
+        case 'V': type = "void"; break;
+        case 'Z': type = "boolean"; break;
+        case 'L': {
+            size_t end = descriptor.find(';', pos);
+            type = descriptor.substr(pos, end - pos);
+            std::replace(type.begin(), type.end(), '/', '.');
+            pos = end + 1;
+            break;
+        }
+        default: throw std::runtime_error("Do not recognize JVM type: " + descriptor);
+    }
+    return type + dimensions;
+}
+
+// "pkg.Class: ret name(param,...)"
+static std::string to_java_method(const std::string& class_descriptor, const std::string& name, const std::string& signature) {
+    size_t pos = 0;
+    std::string result = to_java_type(class_descriptor, pos);
+    pos = signature.find(')') + 1;
+    result += ": " + to_java_type(signature, pos) + " " + name + "(";
+    pos = 1;
+    while (signature.at(pos) != ')') {
+        if (pos > 1) result += ",";
+        result += to_java_type(signature, pos);
+    }
+    return result + ")";
+}
+
+struct Constant_Pool {
+    std::vector<unsigned char> bytes;
+    std::vector<size_t> offsets; // of the tags of the entries
+
+    unsigned int u1(size_t offset) const { return bytes.at(offset); }
+    unsigned int u2(size_t offset) const { return u1(offset) << 8 | u1(offset + 1); }
+
+    Constant_Pool() = default;
+
+    Constant_Pool(const unsigned char* data, jint length, jint count): bytes(data, data + length), offsets(count, 0) {
+        size_t offset = 0;
+        for (jint i = 1; i < count; i++) {
+            offsets[i] = offset;
+            switch (u1(offset)) {
+                case 1: offset += 3 + u2(offset + 1); break;            // Utf8
+                case 5: case 6: offset += 9; i++; break;                // Long, Double
+                case 7: case 8: case 16: case 19: case 20: offset += 3; break;
+                case 15: offset += 4; break;                            // MethodHandle
+                default: offset += 5; break;
+            }
+        }
+    }
+
+    std::string utf8(unsigned int index) const {
+        size_t offset = offsets.at(index);
+        size_t length = u2(offset + 1);
+        return std::string(reinterpret_cast<const char*>(bytes.data()) + offset + 3, length);
+    }
+
+    // The method that a Methodref or InterfaceMethodref refers to.
+    std::string method_ref(unsigned int index) const {
+        size_t ref = offsets.at(index);
+        size_t name_and_type = offsets.at(u2(ref + 3));
+        std::string class_name = utf8(u2(offsets.at(u2(ref + 1)) + 1));
+        std::string descriptor = class_name.starts_with("[") ? class_name : "L" + class_name + ";";
+        return to_java_method(descriptor, utf8(u2(name_and_type + 1)), utf8(u2(name_and_type + 3)));
+    }
+};
+
+struct Edges_Writer {
+    jvmtiEnv *jvmti;
+    JNIEnv *jni;
+    std::unordered_map<jmethodID, std::string> method_names;
+    std::unordered_map<std::string, Constant_Pool> constant_pools;
+
+    const std::string& method_name(jmethodID method) {
+        auto [it, inserted] = method_names.try_emplace(method);
+        if (inserted) {
+            jclass cls;
+            char *class_signature, *name, *signature;
+            if (jvmti->GetMethodDeclaringClass(method, &cls) != JVMTI_ERROR_NONE) return it->second;
+            if (jvmti->GetClassSignature(cls, &class_signature, nullptr) == JVMTI_ERROR_NONE) {
+                std::string descriptor(class_signature);
+                jvmti->Deallocate((unsigned char*) class_signature);
+                if (closure_renaming.contains(descriptor))
+                    descriptor = "L" + closure_renaming[descriptor] + ";";
+                else if (size_t suffix = descriptor.find('.'); suffix != std::string::npos)
+                    descriptor[suffix] = '/'; // the suffix of hidden classes
+                if (jvmti->GetMethodName(method, &name, &signature, nullptr) == JVMTI_ERROR_NONE) {
+                    it->second = to_java_method(descriptor, name, signature);
+                    jvmti->Deallocate((unsigned char*) name);
+                    jvmti->Deallocate((unsigned char*) signature);
+                }
+            }
+            jni->DeleteLocalRef(cls);
+        }
+        return it->second;
+    }
+
+    const Constant_Pool& constant_pool(jclass cls) {
+        // classes of different class loaders can have the same name
+        char* signature = nullptr;
+        jint hash = 0;
+        jvmti->GetClassSignature(cls, &signature, nullptr);
+        jvmti->GetObjectHashCode(cls, &hash);
+        std::string key = std::string(signature == nullptr ? "" : signature) + "@" + std::to_string(hash);
+        jvmti->Deallocate((unsigned char*) signature);
+        auto [it, inserted] = constant_pools.try_emplace(key);
+        if (inserted) {
+            jint count, length;
+            unsigned char* bytes;
+            if (jvmti->GetConstantPool(cls, &count, &length, &bytes) == JVMTI_ERROR_NONE) {
+                it->second = Constant_Pool(bytes, length, count);
+                jvmti->Deallocate(bytes);
+            }
+        }
+        return it->second;
+    }
+
+    // The call type and the declared target of a call site.
+    std::pair<std::string, std::string> call_site(jmethodID method, jlocation pc) {
+        std::pair<std::string, std::string> result;
+        jint length;
+        unsigned char* code;
+        if (pc < 0 || jvmti->GetBytecodes(method, &length, &code) != JVMTI_ERROR_NONE) return result;
+        if (pc + 2 < length) {
+            static const char* const call_types[] =
+                {"invokevirtual", "invokespecial", "invokestatic", "invokeinterface", "invokedynamic"};
+            int opcode = code[pc];
+            if (opcode >= 0xb6 && opcode <= 0xba) {
+                result.first = call_types[opcode - 0xb6];
+                jclass cls;
+                if (opcode != 0xba && jvmti->GetMethodDeclaringClass(method, &cls) == JVMTI_ERROR_NONE) {
+                    try {
+                        result.second = constant_pool(cls).method_ref(code[pc + 1] << 8 | code[pc + 2]);
+                    } catch (const std::exception& e) {
+                        // hidden classes of the JVM can have patched constant pools
+                        result.second = "";
+                    }
+                    jni->DeleteLocalRef(cls);
+                }
+            }
+        }
+        jvmti->Deallocate(code);
+        return result;
+    }
+
+    void write() {
+        std::ofstream file(call_graph_file_name, std::ios::binary);
+        boost::iostreams::filtering_ostream out;
+        out.push(boost::iostreams::gzip_compressor());
+        out.push(file);
+        std::unordered_set<std::string> lines; // different methods can have the same name (class loaders, closures)
+        for (const Edge& edge : edge_pool) {
+            const std::string caller = method_name(edge.caller);
+            const std::string callee = method_name(edge.callee);
+            if (caller.empty() || callee.empty()) continue;
+            auto [call_type, declared_target] = call_site(edge.caller, edge.pc);
+            lines.insert(caller + "|" + std::to_string(edge.pc < 0 ? -1 : edge.pc + 1) + "|" + std::to_string(edge.pc)
+                + "|" + call_type + "|" + declared_target + "|" + callee + "|");
+        }
+        std::vector<std::string_view> sorted(lines.begin(), lines.end());
+        std::sort(sorted.begin(), sorted.end());
+        out << "caller|line|pc|call-type|declared-target|target|info\n"sv;
+        for (const auto& line : sorted) out << line << "\n"sv;
+        boost::iostreams::close(out);
+        std::cerr << "JVMTI Agent - " << sorted.size() << " edges written to " << call_graph_file_name << std::endl;
+    }
+};
+
 void JNICALL VMInit(jvmtiEnv *jvmti, JNIEnv* jni, jthread thread) {
-    std::cout << "JVMTI Agent - VMInit\n"sv;
+    if (!edges_mode) std::cout << "JVMTI Agent - VMInit\n"sv;
 
     jclass stackOverflowClass = jni->FindClass("java/lang/StackOverflowError");
     jmethodID stackOverflowCtor = jni->GetMethodID(stackOverflowClass, "<init>", "()V");
@@ -609,6 +856,11 @@ void JNICALL VMInit(jvmtiEnv *jvmti, JNIEnv* jni, jthread thread) {
 
 JNIEXPORT void JNICALL VMDeath(jvmtiEnv *jvmti, JNIEnv* jni) {
     std::lock_guard<std::mutex> lock(method_entry_mutex);
+    if (edges_mode) {
+        edges_written = true;
+        Edges_Writer{jvmti, jni}.write();
+        return;
+    }
     std::cout << "JVMTI Agent - VMDeath: Start final serialization.\n"sv;
     write_cg_to_file(jvmti);
     std::cout << "JVMTI Agent - VMDeath: Final serialization finished.\n"sv;
@@ -616,17 +868,31 @@ JNIEXPORT void JNICALL VMDeath(jvmtiEnv *jvmti, JNIEnv* jni) {
 
 JNIEXPORT jint JNICALL Agent_OnLoad(JavaVM *vm, char *options, void *reserved) {
     call_graph_file_name = options;
+    if (options != nullptr && std::string_view(options).starts_with("edges=")) {
+        edges_mode = true;
+        call_graph_file_name = options + strlen("edges=");
+    }
 
-    vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_0);
+    vm->GetEnv((void**)&jvmti, JVMTI_VERSION_1_1);
 
     jvmtiCapabilities capabilities = {0};
+    if (edges_mode) {
+        capabilities.can_get_bytecodes = 1;
+        capabilities.can_get_constant_pool = 1;
+#ifdef JVMTI_VERSION_21
+        // otherwise there are no events in virtual threads (the bit is never set in older JVMs)
+        jvmtiCapabilities potential = {0};
+        jvmti->GetPotentialCapabilities(&potential);
+        capabilities.can_support_virtual_threads = potential.can_support_virtual_threads;
+#endif
+    }
     capabilities.can_generate_method_entry_events = 1;
     capabilities.can_get_line_numbers = 1;
     jvmti->AddCapabilities(&capabilities);
 
     jvmtiEventCallbacks callbacks = {0};
     callbacks.VMInit = VMInit;
-    callbacks.MethodEntry = MethodEntry;
+    callbacks.MethodEntry = edges_mode ? MethodEntryEdges : MethodEntry;
     callbacks.ClassPrepare = ClassPrepare;
     callbacks.VMDeath = VMDeath;
     jvmti->SetEventCallbacks(&callbacks, sizeof(callbacks));
